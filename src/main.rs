@@ -2,20 +2,25 @@ mod config;
 
 use crate::config::Config;
 use futures::future::try_join_all;
-use std::io::Result;
 use tokio::time::{interval, Duration};
 use tracing_log::log;
 
 const DYNDNS_ENDPOINT: &str = "https://api.domeneshop.no/v0/dyndns/update";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn update_domain(domain: &str, config: &Config) -> anyhow::Result<()> {
+async fn update_domain(
+    client: &reqwest::Client,
+    domain: &str,
+    config: &Config,
+) -> anyhow::Result<()> {
     log::info!("Updating domain: '{}'", domain);
     let mut query: Vec<(&str, &str)> = vec![("hostname", domain)];
     if let Some(myip) = &config.myip {
         query.push(("myip", myip));
     }
 
-    let result = reqwest::Client::new()
+    let result = client
         .get(DYNDNS_ENDPOINT)
         .query(&query)
         .basic_auth(&config.token, Some(&config.secret))
@@ -40,28 +45,34 @@ async fn update_domain(domain: &str, config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn update_domains(config: &Config) {
+async fn update_domains(client: &reqwest::Client, config: &Config) {
     log::info!("---- Updating domains ----");
     let futures = config
         .domains
         .iter()
-        .map(|domain| update_domain(domain, config));
+        .map(|domain| update_domain(client, domain, config));
     if let Err(e) = try_join_all(futures).await {
         log::error!("Failed to update domains: {}", e)
     }
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("domeneshop_ddns=debug")
         .init();
 
     let config = Config::from_env();
+    // Without a timeout, a request whose response is lost (e.g. when the
+    // public IP changes mid-flight) waits forever and stalls every later update.
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()?;
     let mut interval = interval(Duration::from_secs(config.interval));
     interval.tick().await;
     loop {
-        update_domains(&config).await;
+        update_domains(&client, &config).await;
         interval.tick().await;
     }
 }
